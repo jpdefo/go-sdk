@@ -92,7 +92,12 @@ type Server struct {
 // ServerOptions is used to configure behavior of the server.
 type ServerOptions struct {
 	// Optional instructions for connected clients.
+	// Ignored when GetInstructions is non-nil.
 	Instructions string
+	// GetInstructions, if non-nil, returns instructions for the client on each
+	// handshake (both initialize and server/discover). When set, it takes
+	// precedence over Instructions.
+	GetInstructions func(ctx context.Context, req Request) string
 	// Logger may be set to a non-nil value to enable logging of server activity.
 	Logger *slog.Logger
 	// If non-nil, called when "notifications/initialized" is received.
@@ -1020,10 +1025,17 @@ func (s *Server) discover(ctx context.Context, req *ServerRequest[*DiscoverParam
 	res := &DiscoverResult{
 		SupportedVersions: versions,
 		Capabilities:      s.capabilities(),
-		Instructions:      s.opts.Instructions,
+		Instructions:      s.instructions(ctx, req),
 	}
 	s.resolveCacheable(ctx, req, &res.Cacheable)
 	return res, nil
+}
+
+func (s *Server) instructions(ctx context.Context, req Request) string {
+	if s.opts.GetInstructions != nil {
+		return s.opts.GetInstructions(ctx, req)
+	}
+	return s.opts.Instructions
 }
 
 // filterSupportedVersions returns the subset of versions that the Transport
@@ -2182,7 +2194,7 @@ var serverMethodInfos = map[string]methodInfo{
 // initializeMethodInfo handles the workaround for #607: we must set
 // params.Capabilities.RootsV2.
 func initializeMethodInfo() methodInfo {
-	info := newServerMethodInfo(serverSessionMethod((*ServerSession).initialize), 0)
+	info := newServerMethodInfo(serverMethod((*Server).initialize), 0)
 	info.unmarshalParams = func(m json.RawMessage) (Params, error) {
 		var params *initializeParamsV2
 		if m != nil {
@@ -2430,10 +2442,12 @@ func (ss *ServerSession) negotiatedLegacyProtocol() bool {
 	return version < protocolVersion20260728
 }
 
-func (ss *ServerSession) initialize(ctx context.Context, params *InitializeParams) (*InitializeResult, error) {
+func (s *Server) initialize(ctx context.Context, req *ServerRequest[*InitializeParams]) (*InitializeResult, error) {
+	params := req.Params
 	if params == nil {
 		return nil, fmt.Errorf("%w: \"params\" must be be provided", jsonrpc2.ErrInvalidParams)
 	}
+	ss := req.Session
 	var (
 		wasInit    bool
 		negotiated string
@@ -2442,22 +2456,21 @@ func (ss *ServerSession) initialize(ctx context.Context, params *InitializeParam
 		wasInit = state.InitializeParams != nil
 		if !wasInit {
 			state.InitializeParams = params
-			state.NegotiatedProtocolVersion = negotiatedVersion(params.ProtocolVersion, ss.server.protocolVersions)
+			state.NegotiatedProtocolVersion = negotiatedVersion(params.ProtocolVersion, s.protocolVersions)
 		}
 		negotiated = state.NegotiatedProtocolVersion
 	})
 	if wasInit {
-		ss.server.opts.Logger.Error("duplicate initialize request")
+		s.opts.Logger.Error("duplicate initialize request")
 		return nil, fmt.Errorf("duplicate %q received", methodInitialize)
 	}
 
-	s := ss.server
 	return &InitializeResult{
 		// TODO(rfindley): alter behavior when falling back to an older version:
 		// reject unsupported features.
 		ProtocolVersion: negotiated,
 		Capabilities:    s.capabilities(),
-		Instructions:    s.opts.Instructions,
+		Instructions:    s.instructions(ctx, req),
 		ServerInfo:      s.impl,
 	}, nil
 }

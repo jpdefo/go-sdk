@@ -3223,3 +3223,61 @@ func TestServerPingRemovedOnNewProtocol(t *testing.T) {
 		t.Errorf("message = %q, want %q", got, want)
 	}
 }
+
+func TestServerGetInstructions(t *testing.T) {
+	ctx := t.Context()
+
+	var (
+		mu      sync.Mutex
+		current = "initial instructions"
+	)
+	setInstructions := func(s string) {
+		mu.Lock()
+		defer mu.Unlock()
+		current = s
+	}
+
+	srv := NewServer(testImpl, &ServerOptions{
+		Instructions: "static fallback",
+		GetInstructions: func(_ context.Context, req Request) string {
+			if req == nil || req.GetSession() == nil {
+				t.Error("GetInstructions received nil request or session")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			return current
+		},
+	})
+
+	connectAndGetInstructions := func(protoVersion string) string {
+		t.Helper()
+		ct, st := NewInMemoryTransports()
+		ss, err := srv.Connect(ctx, st, nil)
+		if err != nil {
+			t.Fatalf("server.Connect: %v", err)
+		}
+		t.Cleanup(func() { ss.Close() })
+
+		client := NewClient(testImpl, nil)
+		cs, err := client.Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: protoVersion})
+		if err != nil {
+			t.Fatalf("client.Connect(%s): %v", protoVersion, err)
+		}
+		t.Cleanup(func() { cs.Close() })
+		return cs.InitializeResult().Instructions
+	}
+
+	for _, version := range []string{protocolVersion20251125, protocolVersion20260728} {
+		t.Run(version, func(t *testing.T) {
+			setInstructions("first-" + version)
+			if got, want := connectAndGetInstructions(version), "first-"+version; got != want {
+				t.Errorf("first handshake instructions = %q, want %q", got, want)
+			}
+
+			setInstructions("updated-" + version)
+			if got, want := connectAndGetInstructions(version), "updated-"+version; got != want {
+				t.Errorf("second handshake instructions = %q, want %q", got, want)
+			}
+		})
+	}
+}
