@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -545,7 +546,10 @@ type ioConn struct {
 	// Write discards (see [ioConn.DropResponse]). It is guarded by sessionMu too.
 	sessionMu       sync.Mutex
 	protocolVersion string
-	dropped         map[jsonrpc2.ID]bool // lazily allocated
+	dropped         map[jsonrpc2.ID]bool   // lazily allocated
+	inFlight        map[jsonrpc2.ID]bool   // incoming call IDs awaiting a response; lazily allocated
+	initIDs         map[jsonrpc2.ID]bool   // incoming initialize call IDs; lazily allocated
+	discoverIDs     map[jsonrpc2.ID]string // incoming server/discover call IDs -> requested version; lazily allocated
 
 	// writeMu is a 1-element semaphore guarding Write, which must be
 	// concurrency safe. Send to it to lock and receive from it to unlock.
@@ -733,13 +737,113 @@ func (t *ioConn) DropResponse(id jsonrpc.ID) {
 	t.dropped[id] = true
 }
 
-// takeDropped reports whether the response to the call with the given ID is
-// to be discarded (see [ioConn.DropResponse]), and forgets the call.
-func (t *ioConn) takeDropped(id jsonrpc.ID) bool {
+// observeIncoming records incoming handshake and cancellation messages so
+// ioConn still enforces protocol-version rules even when wrapped by an
+// external Connection decorator that cannot forward serverSessionUpdated or
+// jsonrpc2.ResponseDropper.
+func (t *ioConn) observeIncoming(msg jsonrpc.Message) {
+	req, ok := msg.(*jsonrpc.Request)
+	if !ok {
+		return
+	}
+	if req.IsCall() {
+		var discoverVersion string
+		if req.Method == methodDiscover && len(req.Params) > 0 {
+			var params struct {
+				Meta struct {
+					ProtocolVersion string `json:"io.modelcontextprotocol/protocolVersion"`
+				} `json:"_meta"`
+			}
+			if err := internaljson.Unmarshal(req.Params, &params); err == nil {
+				discoverVersion = params.Meta.ProtocolVersion
+			}
+		}
+		t.sessionMu.Lock()
+		if t.inFlight == nil {
+			t.inFlight = make(map[jsonrpc2.ID]bool)
+		}
+		t.inFlight[req.ID] = true
+		switch req.Method {
+		case methodInitialize:
+			if t.initIDs == nil {
+				t.initIDs = make(map[jsonrpc2.ID]bool)
+			}
+			t.initIDs[req.ID] = true
+		case methodDiscover:
+			if t.discoverIDs == nil {
+				t.discoverIDs = make(map[jsonrpc2.ID]string)
+			}
+			t.discoverIDs[req.ID] = discoverVersion
+		}
+		t.sessionMu.Unlock()
+		return
+	}
+	if req.Method == notificationCancelled && len(req.Params) > 0 {
+		var params CancelledParams
+		if err := internaljson.UnmarshalUseNumber(req.Params, &params); err != nil {
+			return
+		}
+		id, err := jsonrpc2.MakeID(params.RequestID)
+		if err != nil {
+			return
+		}
+		t.sessionMu.Lock()
+		if t.protocolVersion >= protocolVersion20260728 && t.inFlight[id] {
+			if t.dropped == nil {
+				t.dropped = make(map[jsonrpc2.ID]bool)
+			}
+			t.dropped[id] = true
+		}
+		t.sessionMu.Unlock()
+	}
+}
+
+// observeOutgoingResponse updates negotiated protocol version from outgoing
+// handshake responses, retires the in-flight call ID, and reports whether the
+// response should be discarded (see [ioConn.DropResponse]).
+func (t *ioConn) observeOutgoingResponse(resp *jsonrpc.Response) bool {
 	t.sessionMu.Lock()
-	defer t.sessionMu.Unlock()
-	dropped := t.dropped[id]
-	delete(t.dropped, id)
+	delete(t.inFlight, resp.ID)
+	isInit := t.initIDs[resp.ID]
+	if isInit {
+		delete(t.initIDs, resp.ID)
+	}
+	discoverReqVer, isDiscover := t.discoverIDs[resp.ID]
+	if isDiscover {
+		delete(t.discoverIDs, resp.ID)
+	}
+	dropped := t.dropped[resp.ID]
+	delete(t.dropped, resp.ID)
+	t.sessionMu.Unlock()
+
+	if resp.Error == nil && len(resp.Result) > 0 {
+		var negotiated string
+		switch {
+		case isInit:
+			var res struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			}
+			if err := internaljson.Unmarshal(resp.Result, &res); err == nil {
+				negotiated = res.ProtocolVersion
+			}
+		case isDiscover:
+			var res struct {
+				SupportedVersions []string `json:"supportedVersions"`
+			}
+			if err := internaljson.Unmarshal(resp.Result, &res); err == nil {
+				if discoverReqVer != "" && slices.Contains(res.SupportedVersions, discoverReqVer) {
+					negotiated = discoverReqVer
+				} else {
+					negotiated = negotiateMutuallySupportedVersion(res.SupportedVersions)
+				}
+			}
+		}
+		if negotiated != "" {
+			t.sessionMu.Lock()
+			t.protocolVersion = negotiated
+			t.sessionMu.Unlock()
+		}
+	}
 	return dropped
 }
 
@@ -798,6 +902,7 @@ func (t *ioConn) Read(ctx context.Context) (jsonrpc.Message, error) {
 	if len(t.queue) > 0 {
 		next := t.queue[0]
 		t.queue = t.queue[1:]
+		t.observeIncoming(next)
 		return next, nil
 	}
 
@@ -853,6 +958,9 @@ func (t *ioConn) Read(ctx context.Context) (jsonrpc.Message, error) {
 			}
 		}
 	}
+	if err == nil {
+		t.observeIncoming(msgs[0])
+	}
 	return msgs[0], err
 }
 
@@ -899,7 +1007,7 @@ func (t *ioConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 	// want to collect it into a batch before sending, if we're configured to use
 	// outgoing batches.
 	if resp, ok := msg.(*jsonrpc.Response); ok {
-		if t.takeDropped(resp.ID) {
+		if t.observeOutgoingResponse(resp) {
 			return nil
 		}
 		if batch, ok := t.updateBatch(resp); ok {

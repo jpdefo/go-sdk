@@ -1161,3 +1161,100 @@ func TestIOConnDuplicateInFlightRequestID(t *testing.T) {
 		t.Fatalf("unexpected ping response after reuse: %+v", resp)
 	}
 }
+
+// wrappedConnTransport wraps a Transport's Connection in an anonymous struct
+// that only exposes the exported Connection interface, mimicking an external
+// user-defined Connection decorator that cannot implement serverConnection or
+// jsonrpc2.ResponseDropper.
+type wrappedConnTransport struct{ Transport }
+
+func (w wrappedConnTransport) Connect(ctx context.Context) (Connection, error) {
+	c, err := w.Transport.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return struct{ Connection }{c}, nil
+}
+
+func TestWrappedIOConnRejectsBatch(t *testing.T) {
+	ctx := context.Background()
+	clientR, serverW := io.Pipe()
+	serverR, clientW := io.Pipe()
+	t.Cleanup(func() {
+		clientR.Close()
+		serverW.Close()
+		serverR.Close()
+		clientW.Close()
+	})
+
+	server := NewServer(testImpl, nil)
+	ss, err := server.Connect(ctx, wrappedConnTransport{&IOTransport{Reader: serverR, Writer: serverW}}, nil)
+	if err != nil {
+		t.Fatalf("server.Connect: %v", err)
+	}
+	t.Cleanup(func() { ss.Close() })
+
+	lines := bufio.NewScanner(clientR)
+	fmt.Fprintln(clientW, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"c","version":"v"}}}`)
+	if !lines.Scan() || !strings.Contains(lines.Text(), `"protocolVersion":"2025-11-25"`) {
+		t.Fatalf("initialize response = %q, want 2025-11-25", lines.Text())
+	}
+	fmt.Fprintln(clientW, `{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}`)
+	fmt.Fprintln(clientW, `[{"jsonrpc":"2.0","id":2,"method":"ping"}]`)
+	if lines.Scan() {
+		t.Fatalf("wrapped connection answered batch on 2025-11-25: %s", lines.Text())
+	}
+}
+
+func TestWrappedIOConnDropsCancelledResponse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	clientR, serverW := io.Pipe()
+	serverR, clientW := io.Pipe()
+	t.Cleanup(func() {
+		clientR.Close()
+		serverW.Close()
+		serverR.Close()
+		clientW.Close()
+	})
+
+	started := make(chan struct{})
+	server := NewServer(testImpl, nil)
+	server.AddTool(&Tool{Name: "slow", InputSchema: map[string]any{"type": "object"}}, func(ctx context.Context, _ *CallToolRequest) (*CallToolResult, error) {
+		close(started)
+		<-ctx.Done()
+		return &CallToolResult{Content: []Content{&TextContent{Text: "done"}}}, nil
+	})
+
+	ss, err := server.Connect(ctx, wrappedConnTransport{&IOTransport{Reader: serverR, Writer: serverW}}, nil)
+	if err != nil {
+		t.Fatalf("server.Connect: %v", err)
+	}
+	t.Cleanup(func() { ss.Close() })
+
+	lines := bufio.NewScanner(clientR)
+	// Negotiate 2026-07-28 via server/discover.
+	fmt.Fprintln(clientW, `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"c","version":"v"},"io.modelcontextprotocol/clientCapabilities":{}}}}`)
+	if !lines.Scan() || !strings.Contains(lines.Text(), `"2026-07-28"`) {
+		t.Fatalf("discover response = %q, want 2026-07-28", lines.Text())
+	}
+
+	// Start slow tool call (id 2), wait for handler, cancel it, then let handler finish.
+	fmt.Fprintln(clientW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slow","arguments":{}}}`)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for slow tool to start")
+	}
+	fmt.Fprintln(clientW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":"user cancelled"}}`)
+	// Send a follow-up ping (id 3); its response proves id 2's response was dropped.
+	fmt.Fprintln(clientW, `{"jsonrpc":"2.0","id":3,"method":"ping","params":{}}`)
+
+	if !lines.Scan() {
+		t.Fatalf("expected ping response, got EOF (err=%v)", lines.Err())
+	}
+	if !strings.Contains(lines.Text(), `"id":3`) {
+		t.Fatalf("first response after cancel = %s, want only ping (id 3) with cancelled id 2 dropped", lines.Text())
+	}
+}
